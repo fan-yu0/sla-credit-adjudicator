@@ -7,9 +7,12 @@ URL = "https://status.vendor.example.com/november"
 REQUIRED = 9990  # 99.90%
 DAYS = 30
 TOTAL = DAYS * 1440  # 43200 minutes
+START = "2026-11-01"
+END = "2026-11-30"
 
 BODY = (
-    "November service report. Total availability window 43,200 minutes. "
+    "November service report. Billing period: 2026-11-01 to 2026-11-30 "
+    "(30 days, 43,200 minutes). "
     "Outage on 2026-11-07 lasted 86 minutes (database failover). "
     "All other days were available. Contact: ops@vendor.example.com."
 )
@@ -21,17 +24,34 @@ def _mock(vm, body=BODY, finding=None):
         vm.mock_llm(r".*SERVICE STATUS SCREEN.*", json.dumps(finding))
 
 
-def _finding(downtime=0, consistency="consistent", summary="One outage window."):
+def _finding(
+    downtime=0,
+    consistency="consistent",
+    summary="One outage window.",
+    coverage_start=START,
+    coverage_end=END,
+):
     return {
+        "coverage_start": coverage_start,
+        "coverage_end": coverage_end,
         "downtime_minutes": downtime,
         "consistency": consistency,
         "summary": summary,
     }
 
 
-def _claim(contract, vm, publisher, required=REQUIRED, days=DAYS):
+def _claim(
+    contract,
+    vm,
+    publisher,
+    required=REQUIRED,
+    period_start=START,
+    period_end=END,
+):
     vm.sender = publisher
-    contract.register_claim(CLAIM, "Vendor Inc", URL, required, days)
+    contract.register_claim(
+        CLAIM, "Vendor Inc", URL, required, period_start, period_end
+    )
 
 
 def test_met_sla_owes_no_credit(direct_vm, direct_deploy, direct_alice):
@@ -60,6 +80,11 @@ def test_small_shortfall_pays_tier_one(direct_vm, direct_deploy, direct_alice):
     assert result["uptime_bps"] == 9980
     assert result["decision"] == 2
     assert result["credit_bps"] == 1000
+    assert result["period_start"] == START
+    assert result["period_end"] == END
+    assert result["coverage_start"] == START
+    assert result["coverage_end"] == END
+    assert result["coverage_status"] == 1
     assert contract.is_credit_owed(CLAIM) is True
 
 
@@ -143,15 +168,103 @@ def test_fail_closed_leader_requires_the_sentinel(direct_deploy):
     contract = direct_deploy("contracts/sla_credit_adjudicator.py")
 
     assert contract._is_fail_closed(
-        {"downtime_minutes": 10 ** 9, "consistency": "insufficient"}
+        {
+            "downtime_minutes": 10 ** 9,
+            "consistency": "insufficient",
+            "coverage_start": "",
+            "coverage_end": "",
+        }
     ) is True
     assert contract._is_fail_closed(
-        {"downtime_minutes": 0, "consistency": "insufficient"}
+        {
+            "downtime_minutes": 0,
+            "consistency": "insufficient",
+            "coverage_start": "",
+            "coverage_end": "",
+        }
     ) is False
     assert contract._is_fail_closed(
-        {"downtime_minutes": 10 ** 9, "consistency": "consistent"}
+        {
+            "downtime_minutes": 10 ** 9,
+            "consistency": "consistent",
+            "coverage_start": "",
+            "coverage_end": "",
+        }
+    ) is False
+    assert contract._is_fail_closed(
+        {
+            "downtime_minutes": 10 ** 9,
+            "consistency": "insufficient",
+            "coverage_start": START,
+            "coverage_end": END,
+        }
     ) is False
     assert contract._is_fail_closed("garbage") is False
+
+
+def test_mismatched_report_coverage_needs_review(
+    direct_vm, direct_deploy, direct_alice
+):
+    contract = direct_deploy("contracts/sla_credit_adjudicator.py")
+    _claim(contract, direct_vm, direct_alice)
+    _mock(
+        direct_vm,
+        finding=_finding(
+            downtime=86,
+            coverage_start="2026-10-01",
+            coverage_end="2026-10-31",
+        ),
+    )
+
+    contract.assess(CLAIM)
+
+    result = contract.get_claim(CLAIM)
+    assert result["decision"] == 5
+    assert result["credit_bps"] == 0
+    assert result["coverage_status"] == 2
+    assert result["coverage_start"] == "2026-10-01"
+    assert result["coverage_end"] == "2026-10-31"
+
+
+def test_unknown_report_coverage_needs_review(
+    direct_vm, direct_deploy, direct_alice
+):
+    contract = direct_deploy("contracts/sla_credit_adjudicator.py")
+    _claim(contract, direct_vm, direct_alice)
+    _mock(
+        direct_vm,
+        finding=_finding(
+            downtime=86,
+            coverage_start="",
+            coverage_end="",
+        ),
+    )
+
+    contract.assess(CLAIM)
+
+    result = contract.get_claim(CLAIM)
+    assert result["decision"] == 5
+    assert result["credit_bps"] == 0
+    assert result["coverage_status"] == 0
+
+
+def test_partial_coverage_is_unknown(direct_vm, direct_deploy, direct_alice):
+    contract = direct_deploy("contracts/sla_credit_adjudicator.py")
+    _claim(contract, direct_vm, direct_alice)
+    _mock(
+        direct_vm,
+        finding=_finding(
+            downtime=86,
+            coverage_start=START,
+            coverage_end="",
+        ),
+    )
+
+    contract.assess(CLAIM)
+
+    result = contract.get_claim(CLAIM)
+    assert result["decision"] == 5
+    assert result["coverage_status"] == 0
 
 
 def test_duplicate_claim_is_rejected(direct_vm, direct_deploy, direct_alice, direct_bob):
@@ -170,11 +283,47 @@ def test_invalid_period_is_rejected(direct_vm, direct_deploy, direct_alice):
     contract = direct_deploy("contracts/sla_credit_adjudicator.py")
     direct_vm.sender = direct_alice
     try:
-        contract.register_claim(CLAIM, "Vendor Inc", URL, REQUIRED, 0)
+        contract.register_claim(
+            CLAIM, "Vendor Inc", URL, REQUIRED, "2026-11-30", "2026-11-01"
+        )
         raised = False
     except Exception:
         raised = True
     assert raised is True
+
+
+def test_invalid_calendar_date_is_rejected(direct_vm, direct_deploy, direct_alice):
+    contract = direct_deploy("contracts/sla_credit_adjudicator.py")
+    direct_vm.sender = direct_alice
+    for start, end in (
+        ("2026-02-30", "2026-03-01"),
+        ("2026-13-01", "2026-13-02"),
+        ("not-a-date", "2026-11-30"),
+    ):
+        try:
+            contract.register_claim(CLAIM, "Vendor Inc", URL, REQUIRED, start, end)
+            raised = False
+        except Exception:
+            raised = True
+        assert raised is True
+
+
+def test_period_days_are_derived_from_the_interval(
+    direct_vm, direct_deploy, direct_alice
+):
+    contract = direct_deploy("contracts/sla_credit_adjudicator.py")
+    _claim(
+        contract,
+        direct_vm,
+        direct_alice,
+        period_start="2028-02-01",
+        period_end="2028-02-29",
+    )
+
+    result = contract.get_claim(CLAIM)
+    assert result["period_days"] == 29
+    assert result["period_start"] == "2028-02-01"
+    assert result["period_end"] == "2028-02-29"
 
 
 def test_only_publisher_can_withdraw(direct_vm, direct_deploy, direct_alice, direct_bob):
@@ -201,3 +350,6 @@ def test_policy_schedule_is_stable(direct_deploy):
     assert p["tier_3_credit_bps"] == 5000
     assert p["no_credit"] == 1
     assert p["review_required"] == 5
+    assert p["coverage_unknown"] == 0
+    assert p["coverage_matched"] == 1
+    assert p["coverage_mismatched"] == 2
